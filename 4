@@ -1,0 +1,176 @@
+import os
+import sqlite3
+import pyotp
+from flask import Flask, render_template_string, request, redirect, url_for, session, flash
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+
+app = Flask(__name__)
+# A secure, random key is mandatory to protect session cookies from tampering
+app.config['SECRET_KEY'] = os.urandom(24)
+
+# Initialize the Argon2 password hasher
+ph = PasswordHasher()
+
+# --- Database Setup ---
+def get_db_connection():
+    conn = sqlite3.connect('secure_auth.db')
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    with get_db_connection() as conn:
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                totp_secret TEXT NOT NULL
+            )
+        ''')
+        conn.commit()
+
+# --- HTML Templates (Embedded for simplicity) ---
+BASE_TEMPLATE = """
+<!DOCTYPE html>
+<html>
+<head><title>Secure Auth</title></head>
+<body style="font-family: Arial, sans-serif; margin: 40px;">
+    <h2>Secure Login System</h2>
+    {% with messages = get_flashed_messages() %}
+      {% if messages %}{% for msg in messages %}<p style="color: red;">{{ msg }}</p>{% endfor %}{% endif %}
+    {% endwith %}
+    {% block content %}{% endblock %}
+</body>
+</html>
+"""
+
+REG_LOGIN_HTML = BASE_TEMPLATE + """
+{% block content %}
+<h3>Register / Login</h3>
+<form method="POST" action="/auth">
+    <input type="text" name="username" placeholder="Username" required><br><br>
+    <input type="password" name="password" placeholder="Password" required><br><br>
+    <button type="submit" name="action" value="register">Register</button>
+    <button type="submit" name="action" value="login">Login</button>
+</form>
+{% endblock %}
+"""
+
+TWO_FA_HTML = BASE_TEMPLATE + """
+{% block content %}
+<h3>Two-Factor Authentication</h3>
+<p><strong>Your 2FA Secret:</strong> <span style="background:#eee; padding:3px;">{{ secret }}</span></p>
+<p style="font-size: 0.9em; color: #555;">(In a production app, wrap this secret in a QR code for Google Authenticator/Authy)</p>
+<form method="POST" action="/verify-2fa">
+    <input type="text" name="otp" placeholder="Enter 6-Digit Code" required autocomplete="off"><br><br>
+    <button type="submit">Verify & Login</button>
+</form>
+{% endblock %}
+"""
+
+DASHBOARD_HTML = BASE_TEMPLATE + """
+{% block content %}
+<h3>Welcome, {{ username }}! ✅</h3>
+<p>You have successfully authenticated using secure hashing, parameterized inputs, and 2FA.</p>
+<a href="/logout"><button>Logout</button></a>
+{% endblock %}
+"""
+
+# --- Routes ---
+
+@app.route('/')
+def home():
+    if 'user_id' in session and session.get('2fa_verified'):
+        return render_template_string(DASHBOARD_HTML, username=session['username'])
+    return render_template_string(REG_LOGIN_HTML)
+
+@app.route('/auth', methods=['POST'])
+def auth():
+    username = request.form.get('username', '').strip()
+    password = request.form.get('password', '')
+    action = request.form.get('action')
+
+    # Basic Input Validation
+    if not username or not password or len(password) < 8:
+        flash("Invalid input. Password must be at least 8 characters long.")
+        return redirect(url_for('home'))
+
+    conn = get_db_connection()
+
+    if action == "register":
+        # Hash password securely using Argon2id
+        hashed_password = ph.hash(password)
+        # Generate a unique 2FA secret for the user
+        totp_secret = pyotp.random_base32()
+        
+        try:
+            # Parameterized Query prevents SQL Injection entirely
+            conn.execute(
+                "INSERT INTO users (username, password_hash, totp_secret) VALUES (?, ?, ?)",
+                (username, hashed_password, totp_secret)
+            )
+            conn.commit()
+            flash("Registration successful! Please login.")
+        except sqlite3.IntegrityError:
+            flash("Username already exists.")
+        finally:
+            conn.close()
+        return redirect(url_for('home'))
+
+    elif action == "login":
+        # Parameterized Query fetches user data safely
+        user = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        conn.close()
+
+        if user:
+            try:
+                # Argon2 verification checks the password against the stored hash
+                if ph.verify(user['password_hash'], password):
+                    # Password is correct; store partial session details
+                    session['pending_user_id'] = user['id']
+                    session['pending_username'] = user['username']
+                    session['pending_totp_secret'] = user['totp_secret']
+                    return redirect(url_for('two_factor'))
+            except VerifyMismatchError:
+                pass # Fall through to generic error to prevent user enumeration attacks
+
+        flash("Invalid username or password.")
+        return redirect(url_for('home'))
+
+@app.route('/2fa')
+def two_factor():
+    if 'pending_user_id' not in session:
+        return redirect(url_for('home'))
+    return render_template_string(TWO_FA_HTML, secret=session['pending_totp_secret'])
+
+@app.route('/verify-2fa', methods=['POST'])
+def verify_2fa():
+    if 'pending_user_id' not in session:
+        return redirect(url_for('home'))
+
+    otp = request.form.get('otp', '').strip()
+    totp = pyotp.TOTP(session['pending_totp_secret'])
+
+    # Verify the time-based 6-digit code matches the secret algorithm
+    if totp.verify(otp):
+        # Promote pending session to fully authenticated session
+        session['user_id'] = session.pop('pending_user_id')
+        session['username'] = session.pop('pending_username')
+        session['2fa_verified'] = True
+        session.pop('pending_totp_secret', None)
+        return redirect(url_for('home'))
+    
+    flash("Invalid 2FA code. Try again.")
+    return redirect(url_for('two_factor'))
+
+@app.route('/logout')
+def logout():
+    # Completely clear the server-side session data
+    session.clear()
+    flash("Logged out successfully.")
+    return redirect(url_for('home'))
+
+if __name__ == '__main__':
+    init_db()
+    app.run(debug=True)
